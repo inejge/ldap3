@@ -9,10 +9,10 @@ use nom::branch::alt;
 use nom::bytes::complete::{tag, take_while, take_while1};
 use nom::character::complete::digit1;
 use nom::character::{is_alphabetic, is_alphanumeric, is_hex_digit};
-use nom::combinator::{map, map_res, opt, recognize, verify};
+use nom::combinator::{map, map_res, opt, peek, recognize, verify};
 use nom::multi::{fold_many0, many0, many1};
 use nom::number::complete::be_u8;
-use nom::sequence::{delimited, preceded};
+use nom::sequence::{delimited, preceded, terminated};
 
 #[doc(hidden)]
 pub fn parse(input: impl AsRef<[u8]>) -> Result<Tag, ()> {
@@ -317,7 +317,7 @@ fn extensible(i: &[u8]) -> IResult<&[u8], Tag> {
 
 fn attr_dn_mrule(i: &[u8]) -> IResult<&[u8], Tag> {
     let (i, attr) = attributedescription(i)?;
-    let (i, dn) = opt(tag(b":dn"))(i)?;
+    let (i, dn) = dn_flag(i)?;
     let (i, mrule) = opt(preceded(tag(b":"), attributetype))(i)?;
     let (i, _) = tag(b":=")(i)?;
     let (i, value) = unescaped(i)?;
@@ -325,11 +325,19 @@ fn attr_dn_mrule(i: &[u8]) -> IResult<&[u8], Tag> {
 }
 
 fn dn_mrule(i: &[u8]) -> IResult<&[u8], Tag> {
-    let (i, dn) = opt(tag(b":dn"))(i)?;
+    let (i, dn) = dn_flag(i)?;
     let (i, mrule) = preceded(tag(b":"), attributetype)(i)?;
     let (i, _) = tag(b":=")(i)?;
     let (i, value) = unescaped(i)?;
     Ok((i, extensible_tag(Some(mrule), None, value, dn.is_some())))
+}
+
+// The `:dn` (dnAttributes) flag is `:dn` followed by the `:` of a matching
+// rule or of `:=`. Without the lookahead, the start of a matching rule whose
+// name begins with "dn" (`:dnSubtreeMatch`, `:dnOneLevelMatch`) was taken
+// for the flag, and the rest of the name failed to parse.
+fn dn_flag(i: &[u8]) -> IResult<&[u8], Option<&[u8]>> {
+    opt(terminated(tag(b":dn"), peek(tag(b":"))))(i)
 }
 
 fn extensible_tag(mrule: Option<&[u8]>, attr: Option<&[u8]>, value: Vec<u8>, dn: bool) -> Tag {
@@ -525,6 +533,34 @@ mod test {
         ber_vec_eq(
             "(cn:2.5.13.5:=J D)",
             b"\xa9\x13\x81\x082.5.13.5\x82\x02cn\x83\x03J D",
+        );
+    }
+
+    #[test]
+    fn filt_ext_mrule_named_dn() {
+        ber_vec_eq(
+            "(entryDN:dnSubtreeMatch:=ou=people,dc=example,dc=org)",
+            b"\xa9\x36\x81\x0ednSubtreeMatch\x82\x07entryDN\x83\x1bou=people,dc=example,dc=org",
+        );
+    }
+
+    #[test]
+    fn filt_ext_dn_and_mrule_named_dn() {
+        ber_vec_eq(
+            "(entryDN:dn:dnSubtreeMatch:=x)",
+            b"\xa9\x1f\x81\x0ednSubtreeMatch\x82\x07entryDN\x83\x01x\x84\x01\xff",
+        );
+    }
+
+    #[test]
+    fn filt_ext_no_attr_mrule_named_dn() {
+        ber_vec_eq(
+            "(:dnOneLevelMatch:=x)",
+            b"\xa9\x14\x81\x0fdnOneLevelMatch\x83\x01x",
+        );
+        ber_vec_eq(
+            "(:dn:dnOneLevelMatch:=x)",
+            b"\xa9\x17\x81\x0fdnOneLevelMatch\x83\x01x\x84\x01\xff",
         );
     }
 

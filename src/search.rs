@@ -148,7 +148,13 @@ pub struct SearchEntry {
 impl SearchEntry {
     /// Parse raw BER data and convert it into attribute map(s).
     ///
-    /// __Note__: this function will panic on parsing error.
+    /// For a streaming search, use [`EntriesOnly`](crate::adapters::EntriesOnly)
+    /// or handle referrals and intermediate messages separately before calling
+    /// this method. See [`SearchStream::next`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the result is not a search entry or cannot be parsed.
     pub fn construct(re: ResultEntry) -> SearchEntry {
         let mut tags =
             re.0.match_id(4)
@@ -754,24 +760,28 @@ where
     /// Fetch the next item from the result stream after executing the adapter chain
     /// if there is one.
     ///
-    /// Returns `Ok(None)` at the end of the stream.
+    /// Without a filtering adapter, results can include referrals and
+    /// intermediate messages. Check [`ResultEntry::is_ref`] and
+    /// [`ResultEntry::is_intermediate`] before passing a result to
+    /// [`SearchEntry::construct`].
+    ///
+    /// Returns `Ok(None)` at the end of the stream and sets the state to
+    /// [`StreamState::Done`] when the outermost call completes an active search.
     #[allow(clippy::should_implement_trait)]
     pub async fn next(&mut self) -> Result<Option<ResultEntry>> {
         if self.state != StreamState::Active {
             return Ok(None);
         }
-        if self.ax == self.adapters.len() {
-            let res = self.next_inner().await;
-            if res.is_err() {
-                self.state = StreamState::Error;
-            }
-            return res;
-        }
-        let adapter = self.adapters[self.ax].clone();
-        let mut adapter = adapter.lock().await;
-        self.ax += 1;
-        let res = adapter.next(self).await;
-        self.ax -= 1;
+        let res = if self.ax == self.adapters.len() {
+            self.next_inner().await
+        } else {
+            let adapter = self.adapters[self.ax].clone();
+            let mut adapter = adapter.lock().await;
+            self.ax += 1;
+            let res = adapter.next(self).await;
+            self.ax -= 1;
+            res
+        };
         match res {
             Ok(None) if self.ax == 0 => self.state = StreamState::Done,
             Err(_) => self.state = StreamState::Error,

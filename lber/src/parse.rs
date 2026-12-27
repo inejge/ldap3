@@ -51,7 +51,14 @@ pub fn parse_uint(i: &[u8]) -> nom::IResult<&[u8], u64> {
 }
 
 /// Parse raw BER data into a serializable structure.
+///
+/// Up to 64 nested constructed tags are accepted. Deeper inputs return
+/// [`ErrorKind::TooLarge`] to bound stack use during parsing.
 pub fn parse_tag(i: &[u8]) -> nom::IResult<&[u8], StructureTag> {
+    parse_tag_inner(i, 64)
+}
+
+fn parse_tag_inner(i: &[u8], remaining: usize) -> nom::IResult<&[u8], StructureTag> {
     let (mut i, ((class, structure, id), len)) = tuple((parse_type_header, parse_length))(i)?;
 
     let pl: PL = match structure {
@@ -62,12 +69,18 @@ pub fn parse_tag(i: &[u8]) -> nom::IResult<&[u8], StructureTag> {
             PL::P(content.to_vec())
         }
         TagStructure::Constructed => {
+            let Some(remaining) = remaining.checked_sub(1) else {
+                return Err(nom::Err::Failure(Error::from_error_kind(
+                    i,
+                    ErrorKind::TooLarge,
+                )));
+            };
             let (j, mut content) = take(len)(i)?;
             i = j;
 
             let mut tv: Vec<StructureTag> = Vec::new();
             while content.input_len() > 0 {
-                let (j, sub) = parse_tag(content)?;
+                let (j, sub) = parse_tag_inner(content, remaining)?;
                 content = j;
                 tv.push(sub);
             }
@@ -115,6 +128,25 @@ mod test {
     use super::*;
     use crate::common::TagClass;
     use crate::structure::{PL, StructureTag};
+
+    #[test]
+    fn nesting_limit_applies_per_branch() {
+        // A sequence with two empty sequences at the same level.
+        let bytes = [0x30, 4, 0x30, 0, 0x30, 0];
+        assert!(parse_tag_inner(&bytes, 2).is_ok());
+        assert!(matches!(
+            parse_tag_inner(&bytes, 1),
+            Err(nom::Err::Failure(Error {
+                code: ErrorKind::TooLarge,
+                ..
+            }))
+        ));
+        assert!(parse_tag_inner(&[2, 1, 0], 0).is_ok());
+        assert!(matches!(
+            parse_tag(&bytes[..3]),
+            Err(nom::Err::Incomplete(_))
+        ));
+    }
 
     #[test]
     fn test_primitive() {
